@@ -1,0 +1,17 @@
+name = 'contact-form-mailer' #the name you gave your worker in cloudflare
+main = "worker.js"
+compatibility_date = "2024-11-01"
+
+## Cloudflare Send Email binding (SEB)
+##
+## What to provide:
+## - destination_address: The inbox that should receive messages from the contact form.
+## - You must verify your sender domain and set a sender address in code (see `sender` in worker.js).
+##
+## Note: Replace the example address below with your actual destination inbox.
+[[send_email]]
+name = "SEB"
+destination_address = "privateMail@YourPrivateMailProvider.com"
+
+[observability.logs]
+enabled = true
