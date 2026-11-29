@@ -22,6 +22,9 @@ const CONFIG = {
   PRIMARY_ORIGIN: 'https://yourdomain.com',
   // Sender address from your domain (configured in Cloudflare Email Routing).
   SENDER_EMAIL: 'no-reply@yourdomain.com',
+  // Must match `destination_address` in wrangler.toml and be a *verified*
+  // destination address in this account (Email Routing -> Destination addresses).
+  DESTINATION_EMAIL: 'you@yourdomain.com',
 };
 
 const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -41,6 +44,7 @@ function makeCors(req) {
     'Vary': 'Origin, Access-Control-Request-Headers',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
     'Access-Control-Allow-Headers': reqHeaders,
+    'Access-Control-Expose-Headers': 'X-Error-Id, X-CF-Ray, X-Email-Error',
     'Access-Control-Max-Age': '86400',
   };
 }
@@ -127,27 +131,40 @@ export default {
 
       const emailHeaders =
         `From: ${sender}\r\n` +
+        // RFC 5322 requires a To header; the binding only allows this exact address.
+        `To: ${CONFIG.DESTINATION_EMAIL}\r\n` +
         // Encoded per RFC-2047 if non-ASCII present:
         encodeHeaderLine('Subject', safeSubject) +
         `Date: ${dateHdr}\r\n` +
         `Message-ID: ${msgId(domain)}\r\n` +
         `MIME-Version: 1.0\r\n` +
         `Content-Type: text/plain; charset=utf-8\r\n` +
+        `Content-Transfer-Encoding: 8bit\r\n` +
         (replyTo ? `Reply-To: ${sanitize(replyTo)}\r\n` : "");
 
       const emailBody = safeText.toString();
       const raw = `${emailHeaders}\r\n${emailBody}`;
 
       try {
-        // recipient is null since it comes from destination_address in wrangler.toml 
-        // and has to be verified in cloudflare email routing
-        const email = new EmailMessage(sender, null, raw); 
+        // Recipient must match the binding's destination_address (verified address).
+        const email = new EmailMessage(sender, CONFIG.DESTINATION_EMAIL, raw);
         await env.SEB.send(email);
       } catch (e) {
-        console.error(`[${id}] Email send error`, e);
-        return new Response('Email send failed', {
+        // Cloudflare surfaces actionable codes here (E_SENDER_DOMAIN_NOT_AVAILABLE,
+        // E_RECIPIENT_NOT_ALLOWED, E_FIELD_MISSING, ...). Log them as one line so
+        // `wrangler tail` / Logs show the reason instead of just the callsite.
+        const code = (e && (e.code || e.name)) || 'E_UNKNOWN';
+        const detail = (e && e.message) || String(e);
+        console.error(`[${id}] Email send error | code=${code} | message=${detail}`);
+        return new Response(JSON.stringify({ ok: false, error: 'email_send_failed', code }), {
           status: 502,
-          headers: { ...corsHeaders, 'X-Error-Id': id, 'X-CF-Ray': ray },
+          headers: {
+            ...corsHeaders,
+            'Content-Type': 'application/json',
+            'X-Email-Error': String(code),
+            'X-Error-Id': id,
+            'X-CF-Ray': ray,
+          },
         });
       }
 
@@ -156,7 +173,8 @@ export default {
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     } catch (e) {
-      console.error(`[${id}] Unexpected error`, e);
+      const detail = (e && e.message) || String(e);
+      console.error(`[${id}] Unexpected error | message=${detail}`);
       return new Response('Internal server error', {
         status: 500,
         headers: { ...corsHeaders, 'X-Error-Id': id, 'X-CF-Ray': ray },
