@@ -22,12 +22,22 @@ const CONFIG = {
   PRIMARY_ORIGIN: 'https://yourdomain.com',
   // Sender address from your domain (configured in Cloudflare Email Routing).
   SENDER_EMAIL: 'no-reply@yourdomain.com',
-  // Must match `destination_address` in wrangler.toml and be a *verified*
-  // destination address in this account (Email Routing -> Destination addresses).
-  DESTINATION_EMAIL: 'you@yourdomain.com',
+  // Recipients come from the CONTACT_RECIPIENTS var in wrangler.toml (comma
+  // separated) so addresses live in one deploy-time place. Every entry must
+  // also appear in the binding's `allowed_destination_addresses` and must be a
+  // *verified* destination address of this account.
 };
 
 const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// CONTACT_RECIPIENTS is a comma/space separated deploy-time var; blank or
+// malformed entries are dropped so a typo cannot silently add a recipient.
+function parseRecipients(value) {
+  return String(value || '')
+    .split(/[,;\s]+/)
+    .map((s) => s.trim())
+    .filter((s) => emailRegex.test(s));
+}
 
 // Allowed web origins for POSTs coming from your site.
 // Why: CORS only restricts *reading* responses in browsers; it doesn't stop other sites from POSTing.
@@ -98,6 +108,12 @@ export default {
         return new Response('Server misconfigured (SEB)', { status: 500, headers: corsHeaders, statusText: id });
       }
 
+      const recipients = parseRecipients(env.CONTACT_RECIPIENTS);
+      if (!recipients.length) {
+        console.error(`[${id}] Missing or invalid CONTACT_RECIPIENTS`);
+        return new Response('Server misconfigured (recipients)', { status: 500, headers: corsHeaders, statusText: id });
+      }
+
       let body;
       try { body = await req.json(); }
       catch (e) {
@@ -129,10 +145,13 @@ export default {
       const defaultDomain = CONFIG.SENDER_EMAIL.split("@")[1];
       const domain = sender.split("@")[1] || defaultDomain;
 
-      const emailHeaders =
+      const emailBody = safeText.toString();
+
+      // One message per recipient: EmailMessage takes a single address, and each
+      // copy keeps its own To header so it is not flagged as spoofed/bulk.
+      const buildRaw = (to) =>
         `From: ${sender}\r\n` +
-        // RFC 5322 requires a To header; the binding only allows this exact address.
-        `To: ${CONFIG.DESTINATION_EMAIL}\r\n` +
+        `To: ${to}\r\n` +
         // Encoded per RFC-2047 if non-ASCII present:
         encodeHeaderLine('Subject', safeSubject) +
         `Date: ${dateHdr}\r\n` +
@@ -140,22 +159,28 @@ export default {
         `MIME-Version: 1.0\r\n` +
         `Content-Type: text/plain; charset=utf-8\r\n` +
         `Content-Transfer-Encoding: 8bit\r\n` +
-        (replyTo ? `Reply-To: ${sanitize(replyTo)}\r\n` : "");
+        (replyTo ? `Reply-To: ${sanitize(replyTo)}\r\n` : "") +
+        `\r\n${emailBody}`;
 
-      const emailBody = safeText.toString();
-      const raw = `${emailHeaders}\r\n${emailBody}`;
+      const sendOne = (to) => env.SEB.send(new EmailMessage(sender, to, buildRaw(to)));
 
-      try {
-        // Recipient must match the binding's destination_address (verified address).
-        const email = new EmailMessage(sender, CONFIG.DESTINATION_EMAIL, raw);
-        await env.SEB.send(email);
-      } catch (e) {
-        // Cloudflare surfaces actionable codes here (E_SENDER_DOMAIN_NOT_AVAILABLE,
-        // E_RECIPIENT_NOT_ALLOWED, E_FIELD_MISSING, ...). Log them as one line so
-        // `wrangler tail` / Logs show the reason instead of just the callsite.
+      const settled = await Promise.allSettled(recipients.map(sendOne));
+      const failures = settled.filter((r) => r.status === 'rejected');
+      const delivered = settled.length - failures.length;
+
+      // Cloudflare surfaces actionable codes here (E_SENDER_DOMAIN_NOT_AVAILABLE,
+      // E_RECIPIENT_NOT_ALLOWED, E_FIELD_MISSING, ...). Log them as one line so
+      // `wrangler tail` / Logs show the reason instead of just the callsite.
+      for (const f of failures) {
+        const e = f.reason;
         const code = (e && (e.code || e.name)) || 'E_UNKNOWN';
         const detail = (e && e.message) || String(e);
         console.error(`[${id}] Email send error | code=${code} | message=${detail}`);
+      }
+
+      if (!delivered) {
+        const first = failures[0] && failures[0].reason;
+        const code = (first && (first.code || first.name)) || 'E_UNKNOWN';
         return new Response(JSON.stringify({ ok: false, error: 'email_send_failed', code }), {
           status: 502,
           headers: {
@@ -168,7 +193,9 @@ export default {
         });
       }
 
-      return new Response(JSON.stringify({ ok: true }), {
+      // Partial delivery still counts as sent: the visitor must not resend and
+      // create duplicates. Failures stay in the logs with their error codes.
+      return new Response(JSON.stringify({ ok: true, delivered, failed: failures.length }), {
         status: 200,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });

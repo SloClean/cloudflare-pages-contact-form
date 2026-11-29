@@ -2,16 +2,23 @@ name = 'contact-form-mailer' #the name you gave your worker in cloudflare
 main = "worker.js"
 compatibility_date = "2024-11-01"
 
+## Contact Email Address (Required, separated by commas or spaces)
+## Each address must be verified in the Cloudflare console:
+##   Compute > Email Service > Email Routing > Destination addresses
+## The free plan can only send to verified addresses.
+[vars]
+CONTACT_RECIPIENTS = "privateMail@YourPrivateMailProvider.com,privateMail-2@YourPrivateMailProvider.com"
+
 ## Cloudflare Send Email binding (SEB)
 ##
-## What to provide:
-## - destination_address: The inbox that should receive messages from the contact form.
-## - You must verify your sender domain and set a sender address in code (see `sender` in worker.js).
+## Recipient Whitelist: Must be exactly the same as the addresses in CONTACT_RECIPIENTS above,
+## Otherwise, the Worker will receive E_RECIPIENT_NOT_ALLOWED. Both settings must be modified when adding or deleting recipients.
 ##
-## Note: Replace the example address below with your actual destination inbox.
+## Note: A [[send_email]] entry can only select one restriction method
+## (destination_address / allowed_destination_addresses / allowed_sender_addresses), and they cannot be combined.
 [[send_email]]
 name = "SEB"
-destination_address = "privateMail@YourPrivateMailProvider.com"
+allowed_destination_addresses = ["privateMail@YourPrivateMailProvider.com", "privateMail-2@YourPrivateMailProvider.com"]
 
 [observability.logs]
 enabled = true
